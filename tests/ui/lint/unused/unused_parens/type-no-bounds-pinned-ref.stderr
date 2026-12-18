@@ -1,0 +1,19 @@
+warning: unnecessary parentheses around type
+  --> $DIR/type-no-bounds-pinned-ref.rs:11:34
+   |
+LL | type Single = &'static pin const (dyn A);
+   |                                  ^     ^
+   |
+note: the lint level is defined here
+  --> $DIR/type-no-bounds-pinned-ref.rs:6:9
+   |
+LL | #![warn(unused_parens)]
+   |         ^^^^^^^^^^^^^
+help: remove these parentheses
+   |
+LL - type Single = &'static pin const (dyn A);
+LL + type Single = &'static pin const dyn A;
+   |
+
+warning: 1 warning emitted
+

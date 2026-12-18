@@ -1,0 +1,55 @@
+warning: unnecessary parentheses around type
+  --> $DIR/type-no-bounds.rs:20:28
+   |
+LL | type FnPtrSingle = fn() -> (dyn A);
+   |                            ^     ^
+   |
+note: the lint level is defined here
+  --> $DIR/type-no-bounds.rs:5:9
+   |
+LL | #![warn(unused_parens)]
+   |         ^^^^^^^^^^^^^
+help: remove these parentheses
+   |
+LL - type FnPtrSingle = fn() -> (dyn A);
+LL + type FnPtrSingle = fn() -> dyn A;
+   |
+
+warning: unnecessary parentheses around type
+  --> $DIR/type-no-bounds.rs:22:28
+   |
+LL | type FnPtrNested = fn() -> ((dyn A + Send));
+   |                            ^              ^
+   |
+help: remove these parentheses
+   |
+LL - type FnPtrNested = fn() -> ((dyn A + Send));
+LL + type FnPtrNested = fn() -> (dyn A + Send);
+   |
+
+warning: unnecessary parentheses around type
+  --> $DIR/type-no-bounds.rs:25:43
+   |
+LL | type ParenRefInTraitObj = Box<dyn Fn() -> (&'static (dyn A)) + Send>;
+   |                                           ^                ^
+   |
+help: remove these parentheses
+   |
+LL - type ParenRefInTraitObj = Box<dyn Fn() -> (&'static (dyn A)) + Send>;
+LL + type ParenRefInTraitObj = Box<dyn Fn() -> &'static (dyn A) + Send>;
+   |
+
+warning: unnecessary parentheses around type
+  --> $DIR/type-no-bounds.rs:40:19
+   |
+LL |     let _ = x as &(dyn A);
+   |                   ^     ^
+   |
+help: remove these parentheses
+   |
+LL -     let _ = x as &(dyn A);
+LL +     let _ = x as &dyn A;
+   |
+
+warning: 4 warnings emitted
+

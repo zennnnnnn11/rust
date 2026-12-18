@@ -700,6 +700,7 @@ pub(crate) struct UnusedParens {
 /// ```
 /// type Example = Box<dyn Fn() -> &'static dyn Send>;
 /// ```
+#[derive(Copy, Clone)]
 enum NoBoundsException {
     /// The type must be parenthesized.
     None,
@@ -820,6 +821,45 @@ impl UnusedParens {
         pat_span.ctxt() != parent_span.ctxt()
     }
 
+    fn mark_in_no_bounds_pos(&mut self, id: ast::NodeId, constraint: NoBoundsException) {
+        self.in_no_bounds_pos
+            .entry(id)
+            .and_modify(|existing| {
+                if matches!(constraint, NoBoundsException::None) {
+                    *existing = NoBoundsException::None;
+                }
+            })
+            .or_insert(constraint);
+    }
+
+    fn parenthesized_ret_ty(poly_trait_ref: &ast::PolyTraitRef) -> Option<&ast::Ty> {
+        if let [.., segment] = &*poly_trait_ref.trait_ref.path.segments
+            && let Some(args) = segment.args.as_ref()
+            && let ast::GenericArgs::Parenthesized(paren_args) = &**args
+            && let ast::FnRetTy::Ty(ret_ty) = &paren_args.output
+        {
+            Some(ret_ty)
+        } else {
+            None
+        }
+    }
+
+    fn mark_generic_bounds_in_no_bounds_pos(
+        &mut self,
+        bounds: &[ast::GenericBound],
+        last_constraint: NoBoundsException,
+    ) {
+        for (i, bound) in bounds.iter().enumerate() {
+            if let ast::GenericBound::Trait(poly_trait_ref) = bound
+                && let Some(ret_ty) = Self::parenthesized_ret_ty(poly_trait_ref)
+            {
+                let constraint =
+                    if i == bounds.len() - 1 { last_constraint } else { NoBoundsException::None };
+                self.mark_in_no_bounds_pos(ret_ty.id, constraint);
+            }
+        }
+    }
+
     fn cast_followed_by_lt(&self, expr: &ast::Expr) -> Option<ast::NodeId> {
         if let ExprKind::Binary(op, lhs, _rhs) = &expr.kind
             && (op.node == ast::BinOpKind::Lt || op.node == ast::BinOpKind::Shl)
@@ -847,6 +887,18 @@ impl EarlyLintPass for UnusedParens {
         }
 
         match e.kind {
+            ExprKind::Cast(_, ref ty) => {
+                self.mark_in_no_bounds_pos(ty.id, NoBoundsException::OneBound);
+            }
+            ExprKind::Binary(op, ref lhs, _) if op.node == ast::BinOpKind::Add => {
+                let mut cur = lhs;
+                while let ExprKind::Binary(_, _, rhs) = &cur.kind {
+                    cur = rhs;
+                }
+                if let ExprKind::Cast(_, ty) = &cur.kind {
+                    self.mark_in_no_bounds_pos(ty.id, NoBoundsException::None);
+                }
+            }
             ExprKind::Let(ref pat, _, _, _) | ExprKind::ForLoop(ForLoop { ref pat, .. }) => {
                 let avoid_or = Self::pat_is_macro_arg(pat.span, e.span);
                 self.check_unused_parens_pat(cx, pat, avoid_or, false, (true, true));
@@ -992,6 +1044,7 @@ impl EarlyLintPass for UnusedParens {
     }
 
     fn check_ty(&mut self, cx: &EarlyContext<'_>, ty: &ast::Ty) {
+        let own_constraint = self.in_no_bounds_pos.remove(&ty.id);
         if let ast::TyKind::Paren(_) = ty.kind
             && Some(&ty.id) == self.parens_in_cast_in_lt.last()
         {
@@ -1012,7 +1065,7 @@ impl EarlyLintPass for UnusedParens {
             ast::TyKind::Paren(r) => {
                 let unused_parens = match &r.kind {
                     ast::TyKind::ImplTrait(_, bounds) | ast::TyKind::TraitObject(bounds, _) => {
-                        match self.in_no_bounds_pos.get(&ty.id) {
+                        match own_constraint {
                             Some(NoBoundsException::None) => false,
                             Some(NoBoundsException::OneBound) => bounds.len() <= 1,
                             None => true,
@@ -1025,6 +1078,10 @@ impl EarlyLintPass for UnusedParens {
                 };
 
                 if unused_parens {
+                    if let Some(constraint) = own_constraint {
+                        self.mark_in_no_bounds_pos(r.id, constraint);
+                    }
+
                     let spans = (!ty.span.from_expansion())
                         .then(|| {
                             r.span
@@ -1038,41 +1095,35 @@ impl EarlyLintPass for UnusedParens {
 
                 self.with_self_ty_parens = false;
             }
-            ast::TyKind::Ref(_, inner_ty, _) | ast::TyKind::Ptr(inner_ty, _) => {
+            ast::TyKind::Ref(_, inner_ty, _)
+            | ast::TyKind::Ptr(inner_ty, _)
+            | ast::TyKind::PinnedRef(_, inner_ty, _) => {
                 // If this type itself appears in no-bounds position, we propagate its
-                // potentially tighter constraint or risk a false posive (issue 143653).
-                let own_constraint = self.in_no_bounds_pos.get(&ty.id);
-                let constraint = match own_constraint {
-                    Some(NoBoundsException::None) => NoBoundsException::None,
-                    Some(NoBoundsException::OneBound) => NoBoundsException::OneBound,
-                    None => NoBoundsException::OneBound,
-                };
-                self.in_no_bounds_pos.insert(inner_ty.id, constraint);
+                // potentially tighter constraint or risk a false positive (issue 143653).
+                self.mark_in_no_bounds_pos(
+                    inner_ty.id,
+                    own_constraint.unwrap_or(NoBoundsException::OneBound),
+                );
+            }
+            ast::TyKind::FnPtr(fn_ptr) => {
+                if let ast::FnRetTy::Ty(ret_ty) = &fn_ptr.decl.output {
+                    self.mark_in_no_bounds_pos(
+                        ret_ty.id,
+                        own_constraint.unwrap_or(NoBoundsException::OneBound),
+                    );
+                }
             }
             ast::TyKind::TraitObject(bounds, _) | ast::TyKind::ImplTrait(_, bounds) => {
+                self.mark_generic_bounds_in_no_bounds_pos(
+                    bounds,
+                    own_constraint.unwrap_or(NoBoundsException::OneBound),
+                );
                 for i in 0..bounds.len() {
                     let is_last = i == bounds.len() - 1;
 
                     if let ast::GenericBound::Trait(poly_trait_ref) = &bounds[i] {
-                        let fn_with_explicit_ret_ty = if let [.., segment] =
-                            &*poly_trait_ref.trait_ref.path.segments
-                            && let Some(args) = segment.args.as_ref()
-                            && let ast::GenericArgs::Parenthesized(paren_args) = &**args
-                            && let ast::FnRetTy::Ty(ret_ty) = &paren_args.output
-                        {
-                            self.in_no_bounds_pos.insert(
-                                ret_ty.id,
-                                if is_last {
-                                    NoBoundsException::OneBound
-                                } else {
-                                    NoBoundsException::None
-                                },
-                            );
-
-                            true
-                        } else {
-                            false
-                        };
+                        let fn_with_explicit_ret_ty =
+                            Self::parenthesized_ret_ty(poly_trait_ref).is_some();
 
                         // In edition 2015, dyn is a contextual keyword and `dyn::foo::Bar` is
                         // parsed as a path, so parens are necessary to disambiguate. See
@@ -1124,11 +1175,56 @@ impl EarlyLintPass for UnusedParens {
         }
     }
 
+    fn check_generic_args(&mut self, _: &EarlyContext<'_>, args: &ast::GenericArgs) {
+        match args {
+            ast::GenericArgs::Parenthesized(paren_args) => {
+                if let ast::FnRetTy::Ty(ret_ty) = &paren_args.output {
+                    self.mark_in_no_bounds_pos(ret_ty.id, NoBoundsException::OneBound);
+                }
+            }
+            ast::GenericArgs::AngleBracketed(angle_args) => {
+                for arg in &angle_args.args {
+                    if let ast::AngleBracketedArg::Constraint(constraint) = arg
+                        && let ast::AssocItemConstraintKind::Bound { bounds } = &constraint.kind
+                    {
+                        self.mark_generic_bounds_in_no_bounds_pos(
+                            bounds,
+                            NoBoundsException::OneBound,
+                        );
+                    }
+                }
+            }
+            ast::GenericArgs::ParenthesizedElided(_) => {}
+        }
+    }
+
+    fn check_generic_param(&mut self, _: &EarlyContext<'_>, param: &ast::GenericParam) {
+        self.mark_generic_bounds_in_no_bounds_pos(&param.bounds, NoBoundsException::OneBound);
+    }
+
     fn check_item(&mut self, cx: &EarlyContext<'_>, item: &ast::Item) {
+        match &item.kind {
+            ast::ItemKind::Trait(t) => {
+                self.mark_generic_bounds_in_no_bounds_pos(&t.bounds, NoBoundsException::OneBound);
+            }
+            ast::ItemKind::TraitAlias(ta) => {
+                self.mark_generic_bounds_in_no_bounds_pos(&ta.bounds, NoBoundsException::OneBound);
+            }
+            ast::ItemKind::TyAlias(ta) => {
+                self.mark_generic_bounds_in_no_bounds_pos(&ta.bounds, NoBoundsException::OneBound);
+            }
+            _ => {}
+        }
         <Self as UnusedDelimLint>::check_item(self, cx, item)
     }
 
-    fn check_item_post(&mut self, _: &EarlyContext<'_>, _: &rustc_ast::Item) {
+    fn check_trait_item(&mut self, _: &EarlyContext<'_>, item: &ast::AssocItem) {
+        if let ast::AssocItemKind::Type(ta) = &item.kind {
+            self.mark_generic_bounds_in_no_bounds_pos(&ta.bounds, NoBoundsException::OneBound);
+        }
+    }
+
+    fn check_crate_post(&mut self, _: &EarlyContext<'_>, _: &ast::Crate) {
         self.in_no_bounds_pos.clear();
     }
 
@@ -1137,12 +1233,16 @@ impl EarlyLintPass for UnusedParens {
         if let WherePredicateKind::BoundPredicate(WhereBoundPredicate {
             bounded_ty,
             bound_generic_params,
+            bounds,
             ..
         }) = &pred.kind
-            && let ast::TyKind::Paren(_) = &bounded_ty.kind
-            && bound_generic_params.is_empty()
         {
-            self.with_self_ty_parens = true;
+            self.mark_generic_bounds_in_no_bounds_pos(bounds, NoBoundsException::OneBound);
+            if let ast::TyKind::Paren(_) = &bounded_ty.kind
+                && bound_generic_params.is_empty()
+            {
+                self.with_self_ty_parens = true;
+            }
         }
     }
 
